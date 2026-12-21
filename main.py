@@ -819,9 +819,9 @@ def remember_owner(sent: Message, user_id: int | None):
 
 def pager_markup(sid: str, index: int):
     count = len(searches[sid]["tracks"])
-    return keyboard([[("⬅️ Назад", f"n:{sid}:{(index - 1) % count}"),
-                      ("📋 Весь список", f"a:{sid}:{index}"),
-                      ("Вперёд ➡️", f"n:{sid}:{(index + 1) % count}")]])
+    return keyboard([[("⬅️", f"n:{sid}:{(index - 1) % count}"),
+                      ("📋", f"a:{sid}:{index}"),
+                      ("➡️", f"n:{sid}:{(index + 1) % count}")]])
 
 
 def pager_caption(sid: str, index: int) -> str:
@@ -1224,7 +1224,7 @@ async def on_pager(call: CallbackQuery):
         await call.answer("Список устарел, повтори поиск.", show_alert=True)
         return
     if call.from_user.id != search["owner"]:
-        await call.answer("Это не твой поиск: найди свой трек 🙂", show_alert=True)
+        await call.answer()  # чужое нажатие молча игнорируем
         return
     tracks = search["tracks"]
     index = min(int(rest[0]) if rest else 0, len(tracks) - 1)
@@ -1275,7 +1275,7 @@ async def on_menu(call: CallbackQuery):
     kind, value = call.data.split(":", 1)
     owner = menu_owners.get((call.message.chat.id, call.message.message_id))
     if owner and call.from_user.id != owner:
-        await call.answer("Это меню не для тебя 🙂", show_alert=True)
+        await call.answer()  # чужое нажатие молча игнорируем
         return
     source_msg = getattr(call.message, "reply_to_message", None)
     url = video_url((source_msg.text or "") if source_msg else "")

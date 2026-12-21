@@ -104,7 +104,8 @@ dp = Dispatcher()
 downloads = asyncio.Semaphore(3)  # не больше 3 загрузок одновременно
 AI_RE = re.compile(r"^ии(?!\w)[\s,.:;!?—-]*", re.IGNORECASE)
 VK_RE = re.compile(r"^(?:вк|vk)(?!\w)[\s,.:;!?—-]*", re.IGNORECASE)
-found_tracks: dict[str, dict] = {}  # результаты поиска для кнопок
+searches: dict[str, dict] = {}  # результаты поиска: владелец и список треков
+menu_owners: dict[tuple[int, int], int] = {}  # кто вызвал меню: (чат, сообщение) -> ID
 FIND_RE = re.compile(r"^найти(?!\w)[\s,.:;!?—-]*", re.IGNORECASE)  # поиск музыки
 flyer: Flyer | None = None  # создаётся в main()
 PROMPT_RE = re.compile(r"^промп?т(?!\w)[\s:]*(.*)$", re.IGNORECASE | re.DOTALL)
@@ -511,7 +512,7 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
     ])
 
 
-async def show_media_menu(message: Message):
+async def show_media_menu(message: Message, requester_id: int | None = None):
     """Меню отправляется ответом на файл — так бот помнит, что обрабатывать."""
     media, kind = media_of(message)
     if (media.file_size or 0) > MAX_INPUT:
@@ -532,7 +533,8 @@ async def show_media_menu(message: Message):
                 [("🐢 x0.5", "s:0.5"), ("x0.75", "s:0.75")],
                 [("x1.25", "s:1.25"), ("x1.5", "s:1.5"), ("🐇 x2", "s:2")],
                 [("✏️ Своя скорость", "s:custom")]]
-    await message.reply("Что сделать?", reply_markup=keyboard(rows))
+    sent = await message.reply("Что сделать?", reply_markup=keyboard(rows))
+    remember_owner(sent, requester_id)
 
 
 async def process_media(source_msg: Message, action: str, speed: float = 1.0):
@@ -780,16 +782,37 @@ async def search_site(message: Message, query: str):
     await show_found(message, tracks)
 
 
+def track_label(track: dict) -> str:
+    return f"{track['artist']} — {track['title']}" if track.get("artist") else track["title"]
+
+
+def remember_owner(sent: Message, user_id: int | None):
+    if user_id:
+        menu_owners[(sent.chat.id, sent.message_id)] = user_id
+        while len(menu_owners) > 1000:  # старые меню забываем
+            del menu_owners[next(iter(menu_owners))]
+
+
+def pager_view(sid: str, index: int):
+    tracks = searches[sid]["tracks"]
+    count = len(tracks)
+    text = f"🎵 {track_label(tracks[index])}\n({index + 1} из {count})"
+    return text, keyboard([
+        [("⬅️ Назад", f"n:{sid}:{(index - 1) % count}"),
+         ("📋 Весь список", f"a:{sid}:{index}"),
+         ("Вперёд ➡️", f"n:{sid}:{(index + 1) % count}")],
+        [("⬇️ Скачать", f"d:{sid}:{index}")],
+    ])
+
+
 async def show_found(message: Message, tracks: list[dict]):
-    rows = []
-    for track in tracks:
-        key = hashlib.md5(track["url"].encode()).hexdigest()[:16]
-        found_tracks[key] = track
-        label = f"{track['artist']} — {track['title']}" if track["artist"] else track["title"]
-        rows.append([(label[:60], f"l:{key}")])
-    while len(found_tracks) > 500:  # старые результаты забываем
-        del found_tracks[next(iter(found_tracks))]
-    await message.answer("Выбери трек:", reply_markup=keyboard(rows))
+    """Показывает первый результат; листать и скачивать может только тот, кто искал."""
+    sid = hashlib.md5(f"{message.chat.id}{message.message_id}".encode()).hexdigest()[:10]
+    searches[sid] = {"owner": message.from_user.id if message.from_user else 0, "tracks": tracks}
+    while len(searches) > 300:  # старые результаты забываем
+        del searches[next(iter(searches))]
+    text, markup = pager_view(sid, 0)
+    await message.reply(text, reply_markup=markup)
 
 
 def parse_zvuk(page: str) -> list[dict]:
@@ -846,32 +869,6 @@ async def download_file(url: str, path: Path, referer: str = SITE):
                     if size > MAX_SIZE:
                         raise ValueError("Файл больше 50 МБ.")
                     file.write(chunk)
-
-
-@dp.callback_query(F.data.startswith("l:"))
-async def on_site_track(call: CallbackQuery):
-    track = found_tracks.get(call.data[2:])
-    if not track:
-        await call.answer("Список устарел, повтори поиск.", show_alert=True)
-        return
-    if not await close_menu(call):
-        return
-    await call.answer("Скачиваю...")
-    status = await call.message.answer("⏳ Скачиваю трек...")
-    try:
-        async with downloads:
-            with tempfile.TemporaryDirectory() as folder:
-                path = Path(folder) / "track.mp3"
-                await download_file(track["url"], path, track.get("referer", SITE))
-                path = await asyncio.to_thread(strip_cover, path)
-                await send_song(call.message, path, title=track["title"], artist=track["artist"],
-                                itunes_first=True)
-        await status.delete()
-    except ValueError as e:
-        await status.edit_text(str(e))
-    except Exception:
-        log.exception("Ошибка трека с сайта")
-        await status.edit_text("❌ Не получилось скачать трек.")
 
 
 # ───────────── расшифровка голосовых ─────────────
@@ -934,12 +931,11 @@ async def search_youtube(message: Message, query: str):
     if not tracks:
         await message.answer("Ничего не нашёл 😕 Попробуй другую строчку или добавь артиста.")
         return
-    await message.answer("Выбери трек:", reply_markup=keyboard(
-        [[(t["title"][:60], f"t:{t['id']}")] for t in tracks]))
+    await show_found(message, [{"id": t["id"], "artist": "", "title": t["title"]} for t in tracks])
 
 
 # ───────────── обязательная подписка (Flyer) ─────────────
-OWN_BUTTONS = ("t:", "l:", "q:", "m:", "s:", "p:")  # всё остальное — кнопки Flyer
+OWN_BUTTONS = ("n:", "a:", "d:", "q:", "m:", "s:", "p:")  # всё остальное — кнопки Flyer
 
 
 def is_exempt(user_id: int, chat_id: int | None) -> bool:
@@ -1071,7 +1067,7 @@ async def on_media(message: Message):
     if ai and media[1] == "photo":
         await answer_ai(message, text[ai.end():], photo_msg=message)
     else:
-        await show_media_menu(message)
+        await show_media_menu(message, message.from_user.id if message.from_user else None)
 
 
 @dp.message(F.text)
@@ -1149,17 +1145,19 @@ async def on_text(message: Message):
 
     if not text:
         if media_of(message.reply_to_message):
-            await show_media_menu(message.reply_to_message)
+            await show_media_menu(message.reply_to_message,
+                                  message.from_user.id if message.from_user else None)
         else:
             await message.answer("Напиши после «никитабот» ссылку или «ии» и вопрос. "
                                  "Музыку ищи словом «найти».")
         return
 
     if video_url(text):
-        await message.reply("Что скачать?", reply_markup=keyboard([
+        sent = await message.reply("Что скачать?", reply_markup=keyboard([
             [("720p", "q:720"), ("480p", "q:480"), ("360p", "q:360")],
             [("🎵 Только MP3", "q:mp3")],
         ]))
+        remember_owner(sent, message.from_user.id if message.from_user else None)
         return
 
     if URL_RE.match(text):
@@ -1173,17 +1171,19 @@ async def on_text(message: Message):
     await search_zvuk(message, text)  # в личке можно и без «найти»
 
 
-@dp.callback_query(F.data.startswith("t:"))
-async def on_track(call: CallbackQuery):
-    if not await close_menu(call):
-        return
-    await call.answer("Скачиваю...")
-    status = await call.message.answer("⏳ Скачиваю трек...")
+async def download_track(message: Message, track: dict):
+    status = await message.answer("⏳ Скачиваю трек...")
     try:
         async with downloads:
             with tempfile.TemporaryDirectory() as folder:
-                url = f"https://www.youtube.com/watch?v={call.data[2:]}"
-                await send_mp3(call.message, url, folder)
+                if track.get("id"):  # трек с YouTube
+                    await send_mp3(message, f"https://www.youtube.com/watch?v={track['id']}", folder)
+                else:  # трек с сайта
+                    path = Path(folder) / "track.mp3"
+                    await download_file(track["url"], path, track.get("referer", SITE))
+                    path = await asyncio.to_thread(strip_cover, path)
+                    await send_song(message, path, title=track["title"], artist=track["artist"],
+                                    itunes_first=True)
         await status.delete()
     except ValueError as e:
         await status.edit_text(str(e))
@@ -1192,9 +1192,45 @@ async def on_track(call: CallbackQuery):
         await status.edit_text(youtube_reason(e) or "❌ Не получилось скачать трек.")
 
 
+@dp.callback_query(F.data.startswith(("n:", "a:", "d:")))
+async def on_pager(call: CallbackQuery):
+    action, sid, *rest = call.data.split(":")
+    search = searches.get(sid)
+    if not search:
+        await call.answer("Список устарел, повтори поиск.", show_alert=True)
+        return
+    if call.from_user.id != search["owner"]:
+        await call.answer("Это не твой поиск: найди свой трек 🙂", show_alert=True)
+        return
+    tracks = search["tracks"]
+    index = min(int(rest[0]) if rest else 0, len(tracks) - 1)
+
+    if action == "d":
+        if not await close_menu(call):
+            return
+        await call.answer("Скачиваю...")
+        await download_track(call.message, tracks[index])
+        return
+    if action == "n":
+        text, markup = pager_view(sid, index)
+    else:  # «весь список»
+        rows = [[(track_label(t)[:60], f"d:{sid}:{i}")] for i, t in enumerate(tracks)]
+        rows.append([("↩️ Назад к одному", f"n:{sid}:{index}")])
+        text, markup = "Весь список:", keyboard(rows)
+    try:
+        await call.message.edit_text(text, reply_markup=markup)
+    except Exception:  # например, текст не изменился
+        pass
+    await call.answer()
+
+
 @dp.callback_query(F.data.startswith(("q:", "m:", "s:", "p:")))
 async def on_menu(call: CallbackQuery):
     kind, value = call.data.split(":", 1)
+    owner = menu_owners.get((call.message.chat.id, call.message.message_id))
+    if owner and call.from_user.id != owner:
+        await call.answer("Это меню не для тебя 🙂", show_alert=True)
+        return
     source_msg = getattr(call.message, "reply_to_message", None)
     url = video_url((source_msg.text or "") if source_msg else "")
     if not (url if kind == "q" else media_of(source_msg)):

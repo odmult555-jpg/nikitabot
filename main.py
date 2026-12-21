@@ -278,6 +278,16 @@ async def send_song(message: Message, path: Path, title: str, artist: str,
     )
 
 
+def youtube_reason(error: Exception) -> str:
+    text = str(error)
+    if "confirm you" in text and "bot" in text:
+        return ("❌ YouTube не отдаёт файл серверу бота (блокирует хостинг). "
+                "Админу: нужен YT_PROXY или YT_COOKIES_B64.")
+    if "Private video" in text or "unavailable" in text.lower():
+        return "❌ Видео недоступно: закрыто, удалено или ограничено по региону."
+    return ""
+
+
 # ───────────── видео ─────────────
 def download_video(url: str, folder: str, quality: int) -> tuple[Path, dict] | None:
     """Качает в выбранном качестве, а если файл больше лимита — в меньшем."""
@@ -591,9 +601,10 @@ async def send_from_link(source_msg: Message, url: str, choice: str):
         await status.delete()
     except ValueError as e:
         await status.edit_text(str(e))
-    except Exception:
+    except Exception as e:
         log.exception("Ошибка загрузки")
-        await status.edit_text("❌ Не получилось скачать. Возможно, видео закрыто или удалено.")
+        await status.edit_text(youtube_reason(e)
+                               or "❌ Не получилось скачать. Возможно, видео закрыто или удалено.")
 
 
 async def send_mp3(message: Message, url: str, folder: str):
@@ -733,8 +744,10 @@ def parse_tracks(page: str) -> list[dict]:
 
 
 def site_session() -> aiohttp.ClientSession:
+    proxy = YT_PROXY or PROXY
     return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180),
-                                 headers={"User-Agent": BROWSER, "Referer": SITE + "/"})
+                                 headers={"User-Agent": BROWSER, "Referer": SITE + "/"},
+                                 connector=ProxyConnector.from_url(proxy) if proxy else None)
 
 
 async def search_site(message: Message, query: str):
@@ -744,11 +757,16 @@ async def search_site(message: Message, query: str):
     try:
         async with site_session() as session:
             async with session.get(f"{SITE}/mp3/{quote(query[:100], safe='')}") as response:
-                response.raise_for_status()
                 page = await response.text(errors="replace")
+                if response.status != 200:
+                    log.error("ligaudio: HTTP %s, начало ответа: %r", response.status, page[:300])
+                    hint = (" Сайт не пускает сервер бота (нужен прокси: переменная YT_PROXY)."
+                            if response.status in (403, 429, 503) else "")
+                    await message.reply(f"❌ Сайт ответил ошибкой {response.status}.{hint}")
+                    return
     except Exception as e:
         log.exception("Ошибка поиска на ligaudio")
-        await message.reply(f"❌ Сайт с музыкой не отвечает ({type(e).__name__}).")
+        await message.reply(f"❌ Не получилось связаться с сайтом ({type(e).__name__}).")
         return
 
     tracks = parse_tracks(page)
@@ -1123,9 +1141,9 @@ async def on_track(call: CallbackQuery):
         await status.delete()
     except ValueError as e:
         await status.edit_text(str(e))
-    except Exception:
+    except Exception as e:
         log.exception("Ошибка трека")
-        await status.edit_text("❌ Не получилось скачать трек.")
+        await status.edit_text(youtube_reason(e) or "❌ Не получилось скачать трек.")
 
 
 @dp.callback_query(F.data.startswith(("q:", "m:", "s:", "p:")))

@@ -74,6 +74,8 @@ if _env.exists():
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 if not BOT_TOKEN:
     sys.exit("Не задан BOT_TOKEN: впиши его в переменные окружения или в файл .env")
+YT_PROXY = os.getenv("YT_PROXY", "")  # прокси только для YouTube/TikTok
+COOKIES_B64 = os.getenv("YT_COOKIES_B64", "")  # файл cookies.txt в base64
 PROXY = os.getenv("PROXY", "")  # например socks5://user:pass@host:1080
 GROQ_KEY = os.getenv("GROQ_KEY", "")
 SITE = "https://web.ligaudio.ru"  # поиск по команде «найти вк»
@@ -128,8 +130,12 @@ def ydl_options(**extra) -> dict:
         "js_runtimes": {"deno": {"path": find_deno_bin()}},
         **extra,
     }
-    if PROXY:
-        options["proxy"] = PROXY
+    if YT_PROXY or PROXY:  # отдельный прокси только для скачивания видео
+        options["proxy"] = YT_PROXY or PROXY
+    if COOKIES_B64:  # куки YouTube в base64: хостинг не показывает их в репозитории
+        cookies = Path(tempfile.gettempdir()) / "yt_cookies.txt"
+        cookies.write_bytes(base64.b64decode(COOKIES_B64))  # yt-dlp дописывает файл, копия свежая
+        options["cookiefile"] = str(cookies)
     return options
 
 

@@ -79,6 +79,7 @@ COOKIES_B64 = os.getenv("YT_COOKIES_B64", "")  # файл cookies.txt в base64
 PROXY = os.getenv("PROXY", "")  # например socks5://user:pass@host:1080
 GROQ_KEY = os.getenv("GROQ_KEY", "")
 SITE = "https://web.ligaudio.ru"  # поиск по команде «найти вк»
+ZVUK = "https://zvu4it.org"  # основной поиск по команде «найти»
 # обложка для песен с ligaudio, если в iTunes ничего не нашлось
 DEFAULT_COVER = Path(__file__).with_name("cover_default.jpg")
 BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0 Safari/537.36"
@@ -743,10 +744,10 @@ def parse_tracks(page: str) -> list[dict]:
     return parser.tracks[:8]
 
 
-def site_session() -> aiohttp.ClientSession:
-    proxy = YT_PROXY or PROXY
+def site_session(referer: str = SITE, yt_proxy: bool = True) -> aiohttp.ClientSession:
+    proxy = (YT_PROXY if yt_proxy else "") or PROXY
     return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180),
-                                 headers={"User-Agent": BROWSER, "Referer": SITE + "/"},
+                                 headers={"User-Agent": BROWSER, "Referer": referer + "/"},
                                  connector=ProxyConnector.from_url(proxy) if proxy else None)
 
 
@@ -776,6 +777,10 @@ async def search_site(message: Message, query: str):
         await message.reply("Ничего не нашёл 😕 Страницу сайта сохранил в ligaudio_page.html.")
         return
 
+    await show_found(message, tracks)
+
+
+async def show_found(message: Message, tracks: list[dict]):
     rows = []
     for track in tracks:
         key = hashlib.md5(track["url"].encode()).hexdigest()[:16]
@@ -787,8 +792,49 @@ async def search_site(message: Message, query: str):
     await message.answer("Выбери трек:", reply_markup=keyboard(rows))
 
 
-async def download_file(url: str, path: Path):
-    async with site_session() as session:
+def parse_zvuk(page: str) -> list[dict]:
+    """Ссылки на mp3 вида .../mp3-download/<id>/<hash>/Исполнитель - Название.mp3"""
+    tracks, seen = [], set()
+    for link in re.findall(r'href=["\']([^"\']*mp3-download/[^"\']+?\.mp3)["\']', page):
+        url = urljoin(ZVUK, html.unescape(link))
+        if url in seen:
+            continue
+        seen.add(url)
+        name = unquote(Path(urlparse(url).path).stem)
+        artist, sep, title = name.partition(" - ")
+        if not sep:
+            artist, title = "", name
+        tracks.append({"url": url, "artist": artist.strip(), "title": title.strip() or name,
+                       "referer": ZVUK})
+    return tracks[:8]
+
+
+async def search_zvuk(message: Message, query: str):
+    if not query:
+        await message.reply("Напиши название после «найти» 🎵")
+        return
+    try:
+        async with site_session(ZVUK, yt_proxy=False) as session:
+            async with session.get(f"{ZVUK}/tracks/{quote(query[:100], safe='')}") as response:
+                page = await response.text(errors="replace")
+                if response.status != 200:
+                    log.error("zvu4it: HTTP %s, начало ответа: %r", response.status, page[:300])
+                    await message.reply(f"❌ Сайт с музыкой ответил ошибкой {response.status}.")
+                    return
+    except Exception as e:
+        log.exception("Ошибка поиска на zvu4it")
+        await message.reply(f"❌ Не получилось связаться с сайтом ({type(e).__name__}).")
+        return
+    tracks = parse_zvuk(page)
+    if not tracks:
+        log.warning("zvu4it: треков не найдено, начало страницы: %r", page[:300])
+        await message.reply("Ничего не нашёл 😕 Попробуй другую строчку или добавь артиста.")
+        return
+    await show_found(message, tracks)
+
+
+async def download_file(url: str, path: Path, referer: str = SITE):
+    async with site_session(referer, yt_proxy=referer == SITE) as session:
         async with session.get(url) as response:
             response.raise_for_status()
             if "text/html" in response.headers.get("Content-Type", ""):
@@ -816,7 +862,7 @@ async def on_site_track(call: CallbackQuery):
         async with downloads:
             with tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "track.mp3"
-                await download_file(track["url"], path)
+                await download_file(track["url"], path, track.get("referer", SITE))
                 path = await asyncio.to_thread(strip_cover, path)
                 await send_song(call.message, path, title=track["title"], artist=track["artist"],
                                 itunes_first=True)
@@ -824,7 +870,7 @@ async def on_site_track(call: CallbackQuery):
     except ValueError as e:
         await status.edit_text(str(e))
     except Exception:
-        log.exception("Ошибка трека с ligaudio")
+        log.exception("Ошибка трека с сайта")
         await status.edit_text("❌ Не получилось скачать трек.")
 
 
@@ -1085,7 +1131,7 @@ async def on_text(message: Message):
         if vk:
             await search_site(message, query[vk.end():])
         elif query:
-            await search_youtube(message, query)
+            await search_zvuk(message, query)
         else:
             await message.answer("Напиши после «найти» название песни, артиста или строчку 🎵")
         return
@@ -1124,7 +1170,7 @@ async def on_text(message: Message):
         await message.answer("Музыку теперь ищи так: «найти название» или «найти вк название».")
         return
 
-    await search_youtube(message, text)  # в личке можно и без «найти»
+    await search_zvuk(message, text)  # в личке можно и без «найти»
 
 
 @dp.callback_query(F.data.startswith("t:"))

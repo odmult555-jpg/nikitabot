@@ -58,7 +58,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart
 from aiohttp_socks import ProxyConnector
 from aiogram.types import (BufferedInputFile, CallbackQuery, ForceReply, FSInputFile,
-                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
+                           InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAudio, Message)
 from deno import find_deno_bin
 from flyerapi import Flyer
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
@@ -105,6 +105,7 @@ downloads = asyncio.Semaphore(3)  # не больше 3 загрузок одн�
 AI_RE = re.compile(r"^ии(?!\w)[\s,.:;!?—-]*", re.IGNORECASE)
 VK_RE = re.compile(r"^(?:вк|vk)(?!\w)[\s,.:;!?—-]*", re.IGNORECASE)
 searches: dict[str, dict] = {}  # результаты поиска: владелец и список треков
+busy: set[str] = set()  # поиски, в которых сейчас загружается трек
 menu_owners: dict[tuple[int, int], int] = {}  # кто вызвал меню: (чат, сообщение) -> ID
 FIND_RE = re.compile(r"^найти(?!\w)[\s,.:;!?—-]*", re.IGNORECASE)  # поиск музыки
 flyer: Flyer | None = None  # создаётся в main()
@@ -245,8 +246,9 @@ def embed_cover(path: Path, cover: Path, title: str, artist: str) -> Path:
     return result if done.returncode == 0 else path
 
 
-async def send_song(message: Message, path: Path, title: str, artist: str,
-                    duration: int = 0, cover_url: str | None = None, itunes_first: bool = False):
+async def build_song(path: Path, title: str, artist: str, duration: int = 0,
+                     cover_url: str | None = None, itunes_first: bool = False) -> dict:
+    """Готовит файл песни: обложка, теги, имя. Возвращает всё нужное для отправки."""
     query = f"{artist} {title}".strip()
     if itunes_first:  # ligaudio: только iTunes или своя картинка
         image = await itunes_cover(query)
@@ -270,14 +272,36 @@ async def send_song(message: Message, path: Path, title: str, artist: str,
     path = path.rename(path.with_name(f"{name}.mp3"))
     if path.stat().st_size > MAX_SIZE:
         raise ValueError("Файл больше 50 МБ.")
+    return {"path": path, "thumb": thumb, "title": title, "artist": artist, "duration": duration}
+
+
+async def send_song(message: Message, path: Path, title: str, artist: str, duration: int = 0,
+                    cover_url: str | None = None, itunes_first: bool = False):
+    song = await build_song(path, title, artist, duration, cover_url, itunes_first)
     await message.answer_audio(
-        FSInputFile(path),
+        FSInputFile(song["path"]),
         title=title,
         performer=artist or None,
         duration=duration or None,
-        thumbnail=FSInputFile(thumb) if thumb else None,
+        thumbnail=FSInputFile(song["thumb"]) if song["thumb"] else None,
         request_timeout=300,
     )
+
+
+async def fetch_track(track: dict, folder: str) -> dict:
+    """Скачивает трек из результатов поиска и готовит к отправке."""
+    if track.get("id"):  # YouTube
+        path, info = await asyncio.to_thread(
+            download_mp3, f"https://www.youtube.com/watch?v={track['id']}", folder)
+        return await build_song(path,
+                                title=info.get("track") or info.get("title") or "Трек",
+                                artist=info.get("artist") or info.get("uploader") or "",
+                                duration=int(info.get("duration") or 0),
+                                cover_url=info.get("thumbnail"))
+    path = Path(folder) / "track.mp3"  # сайт
+    await download_file(track["url"], path, track.get("referer", SITE))
+    path = await asyncio.to_thread(strip_cover, path)
+    return await build_song(path, track["title"], track["artist"], itunes_first=True)
 
 
 def youtube_reason(error: Exception) -> str:
@@ -793,26 +817,47 @@ def remember_owner(sent: Message, user_id: int | None):
             del menu_owners[next(iter(menu_owners))]
 
 
-def pager_view(sid: str, index: int):
-    tracks = searches[sid]["tracks"]
-    count = len(tracks)
-    text = f"🎵 {track_label(tracks[index])}\n({index + 1} из {count})"
-    return text, keyboard([
-        [("⬅️ Назад", f"n:{sid}:{(index - 1) % count}"),
-         ("📋 Весь список", f"a:{sid}:{index}"),
-         ("Вперёд ➡️", f"n:{sid}:{(index + 1) % count}")],
-        [("⬇️ Скачать", f"d:{sid}:{index}")],
-    ])
+def pager_markup(sid: str, index: int):
+    count = len(searches[sid]["tracks"])
+    return keyboard([[("⬅️ Назад", f"n:{sid}:{(index - 1) % count}"),
+                      ("📋 Весь список", f"a:{sid}:{index}"),
+                      ("Вперёд ➡️", f"n:{sid}:{(index + 1) % count}")]])
+
+
+def pager_caption(sid: str, index: int) -> str:
+    return f"{index + 1} из {len(searches[sid]['tracks'])}"
 
 
 async def show_found(message: Message, tracks: list[dict]):
-    """Показывает первый результат; листать и скачивать может только тот, кто искал."""
+    """Сразу присылает первый трек с кнопками; листать может только тот, кто искал."""
     sid = hashlib.md5(f"{message.chat.id}{message.message_id}".encode()).hexdigest()[:10]
     searches[sid] = {"owner": message.from_user.id if message.from_user else 0, "tracks": tracks}
     while len(searches) > 300:  # старые результаты забываем
         del searches[next(iter(searches))]
-    text, markup = pager_view(sid, 0)
-    await message.reply(text, reply_markup=markup)
+    status = await message.reply("⏳ Загружаю трек...")
+    error = None
+    for index in range(min(3, len(tracks))):  # если первый не скачался, пробуем следующие
+        try:
+            async with downloads:
+                with tempfile.TemporaryDirectory() as folder:
+                    song = await fetch_track(tracks[index], folder)
+                    await message.reply_audio(
+                        FSInputFile(song["path"]),
+                        title=song["title"],
+                        performer=song["artist"] or None,
+                        duration=song["duration"] or None,
+                        thumbnail=FSInputFile(song["thumb"]) if song["thumb"] else None,
+                        caption=pager_caption(sid, index),
+                        reply_markup=pager_markup(sid, index),
+                        request_timeout=300,
+                    )
+            await status.delete()
+            return
+        except Exception as e:
+            log.exception("Ошибка трека")
+            error = e
+    await status.edit_text(youtube_reason(error)
+                           or "❌ Не получилось скачать трек. Попробуй другой запрос.")
 
 
 def parse_zvuk(page: str) -> list[dict]:
@@ -935,7 +980,7 @@ async def search_youtube(message: Message, query: str):
 
 
 # ───────────── обязательная подписка (Flyer) ─────────────
-OWN_BUTTONS = ("n:", "a:", "d:", "q:", "m:", "s:", "p:")  # всё остальное — кнопки Flyer
+OWN_BUTTONS = ("n:", "a:", "b:", "q:", "m:", "s:", "p:")  # всё остальное — кнопки Flyer
 
 
 def is_exempt(user_id: int, chat_id: int | None) -> bool:
@@ -1171,28 +1216,7 @@ async def on_text(message: Message):
     await search_zvuk(message, text)  # в личке можно и без «найти»
 
 
-async def download_track(message: Message, track: dict):
-    status = await message.answer("⏳ Скачиваю трек...")
-    try:
-        async with downloads:
-            with tempfile.TemporaryDirectory() as folder:
-                if track.get("id"):  # трек с YouTube
-                    await send_mp3(message, f"https://www.youtube.com/watch?v={track['id']}", folder)
-                else:  # трек с сайта
-                    path = Path(folder) / "track.mp3"
-                    await download_file(track["url"], path, track.get("referer", SITE))
-                    path = await asyncio.to_thread(strip_cover, path)
-                    await send_song(message, path, title=track["title"], artist=track["artist"],
-                                    itunes_first=True)
-        await status.delete()
-    except ValueError as e:
-        await status.edit_text(str(e))
-    except Exception as e:
-        log.exception("Ошибка трека")
-        await status.edit_text(youtube_reason(e) or "❌ Не получилось скачать трек.")
-
-
-@dp.callback_query(F.data.startswith(("n:", "a:", "d:")))
+@dp.callback_query(F.data.startswith(("n:", "a:", "b:")))
 async def on_pager(call: CallbackQuery):
     action, sid, *rest = call.data.split(":")
     search = searches.get(sid)
@@ -1205,23 +1229,45 @@ async def on_pager(call: CallbackQuery):
     tracks = search["tracks"]
     index = min(int(rest[0]) if rest else 0, len(tracks) - 1)
 
-    if action == "d":
-        if not await close_menu(call):
-            return
-        await call.answer("Скачиваю...")
-        await download_track(call.message, tracks[index])
+    if action == "a":  # «весь список»: трек остаётся, меняются только кнопки
+        rows = [[(track_label(t)[:60], f"n:{sid}:{i}")] for i, t in enumerate(tracks)]
+        rows.append([("↩️ Назад", f"b:{sid}:{index}")])
+        await call.message.edit_reply_markup(reply_markup=keyboard(rows))
+        await call.answer()
         return
-    if action == "n":
-        text, markup = pager_view(sid, index)
-    else:  # «весь список»
-        rows = [[(track_label(t)[:60], f"d:{sid}:{i}")] for i, t in enumerate(tracks)]
-        rows.append([("↩️ Назад к одному", f"n:{sid}:{index}")])
-        text, markup = "Весь список:", keyboard(rows)
+    if action == "b":
+        await call.message.edit_reply_markup(reply_markup=pager_markup(sid, index))
+        await call.answer()
+        return
+
+    # «назад»/«вперёд»/выбор из списка: подменяем песню в том же сообщении
+    if sid in busy:
+        await call.answer("Подожди, трек ещё загружается 🙂")
+        return
+    busy.add(sid)
     try:
-        await call.message.edit_text(text, reply_markup=markup)
-    except Exception:  # например, текст не изменился
-        pass
-    await call.answer()
+        await call.answer("⏳ Загружаю трек...")
+        async with downloads:
+            with tempfile.TemporaryDirectory() as folder:
+                song = await fetch_track(tracks[index], folder)
+                await call.message.edit_media(
+                    InputMediaAudio(
+                        media=FSInputFile(song["path"]),
+                        thumbnail=FSInputFile(song["thumb"]) if song["thumb"] else None,
+                        title=song["title"],
+                        performer=song["artist"] or None,
+                        duration=song["duration"] or None,
+                        caption=pager_caption(sid, index),
+                    ),
+                    reply_markup=pager_markup(sid, index),
+                )
+    except ValueError as e:
+        await call.message.answer(str(e))
+    except Exception as e:
+        log.exception("Ошибка трека")
+        await call.message.answer(youtube_reason(e) or "❌ Не получилось загрузить этот трек.")
+    finally:
+        busy.discard(sid)
 
 
 @dp.callback_query(F.data.startswith(("q:", "m:", "s:", "p:")))

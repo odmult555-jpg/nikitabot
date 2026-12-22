@@ -77,7 +77,6 @@ if not BOT_TOKEN:
 YT_PROXY = os.getenv("YT_PROXY", "")  # прокси только для YouTube/TikTok
 COOKIES_B64 = os.getenv("YT_COOKIES_B64", "")  # файл cookies.txt в base64
 PROXY = os.getenv("PROXY", "")  # например socks5://user:pass@host:1080
-GROQ_KEY = os.getenv("GROQ_KEY", "")  # расшифровка голосовых
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")  # ИИ: текст и фото
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/"
               "models/gemini-4-hydrogen:generateContent")
@@ -687,14 +686,21 @@ async def ask_ai(question: str, image: bytes | None = None) -> str:
     if image:
         parts.append({"inlineData": {"mimeType": "image/jpeg",
                                      "data": base64.b64encode(image).decode()}})
+    answer = await gemini(parts, ai_prompt + " Пиши без Markdown-разметки.")
+    return answer or "хз чё сказать("
+
+
+async def gemini(parts: list[dict], system: str = "") -> str:
+    """Запрос к Gemini: возвращает текст ответа (может быть пустым)."""
     payload = {
-        "systemInstruction": {"parts": [{"text": ai_prompt + " Пиши без Markdown-разметки."}]},
         "contents": [{"role": "user", "parts": parts}],
         # в лимит входят и размышления модели, поэтому он с запасом
         "generationConfig": {"maxOutputTokens": 8192,
                              "thinkingConfig": {"thinkingLevel": "low"}},
     }
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120),
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180),
                                      connector=ProxyConnector.from_url(PROXY) if PROXY else None) as session:
         async with session.post(GEMINI_URL, json=payload,
                                 headers={"x-goog-api-key": GEMINI_KEY}) as response:
@@ -702,9 +708,8 @@ async def ask_ai(question: str, image: bytes | None = None) -> str:
                 raise RuntimeError(f"Gemini {response.status}: {await response.text()}")
             data = await response.json()
     candidates = data.get("candidates") or [{}]  # пусто, если запрос заблокирован фильтром
-    answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])
-                     if not p.get("thought"))
-    return answer.strip() or "хз чё сказать("
+    return "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])
+                   if not p.get("thought")).strip()
 
 
 async def answer_ai(message: Message, question: str, photo_msg: Message | None = None):
@@ -944,23 +949,17 @@ def wants_transcript(text: str, has_prefix: bool) -> bool:
 
 
 async def transcribe(audio: bytes) -> str:
-    form = aiohttp.FormData()
-    form.add_field("file", audio, filename="voice.ogg", content_type="audio/ogg")
-    form.add_field("model", "whisper-large-v3")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180),
-                                     connector=ProxyConnector.from_url(PROXY) if PROXY else None) as session:
-        async with session.post("https://api.groq.com/openai/v1/audio/transcriptions", data=form,
-                                headers={"Authorization": f"Bearer {GROQ_KEY}"}) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Groq {response.status}: {await response.text()}")
-            data = await response.json()
-    return data["text"].strip()
+    return await gemini([
+        {"text": "Расшифруй это аудио дословно. Верни только текст, без комментариев. "
+                 "Если речи нет, верни пустой ответ."},
+        {"inlineData": {"mimeType": "audio/ogg", "data": base64.b64encode(audio).decode()}},
+    ])
 
 
 async def send_transcript(message: Message):
     voice = replied_voice(message)
-    if (voice.file_size or 0) > MAX_INPUT:
-        await message.reply("😕 Голосовое больше 20 МБ, не могу его открыть.")
+    if (voice.file_size or 0) > 14 * 1024 * 1024:
+        await message.reply("😕 Голосовое больше 14 МБ, не могу его открыть.")
         return
     status = await message.reply("⏳ Расшифровываю...")
     try:
@@ -970,7 +969,7 @@ async def send_transcript(message: Message):
             text = await transcribe(buffer.getvalue())
     except Exception as e:
         log.exception("Ошибка расшифровки")
-        reason = str(e)[:8].strip(" :") if str(e).startswith("Groq ") else type(e).__name__
+        reason = str(e)[:10].strip(" :") if str(e).startswith("Gemini ") else type(e).__name__
         await status.edit_text(f"❌ Не получилось расшифровать. ({reason})")
         return
     if not text:

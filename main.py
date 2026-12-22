@@ -690,6 +690,9 @@ async def ask_ai(question: str, image: bytes | None = None) -> str:
     return answer or "хз чё сказать("
 
 
+AI_ATTEMPTS = 10  # сколько раз пробовать запрос к ИИ
+
+
 async def gemini(parts: list[dict], system: str = "") -> str:
     """Запрос к Gemini: возвращает текст ответа (может быть пустым)."""
     payload = {
@@ -700,13 +703,25 @@ async def gemini(parts: list[dict], system: str = "") -> str:
     }
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180),
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120),
                                      connector=ProxyConnector.from_url(PROXY) if PROXY else None) as session:
-        async with session.post(GEMINI_URL, json=payload,
-                                headers={"x-goog-api-key": GEMINI_KEY}) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Gemini {response.status}: {await response.text()}")
-            data = await response.json()
+        for attempt in range(1, AI_ATTEMPTS + 1):
+            status = 0  # 0 — ошибка сети или таймаут
+            try:
+                async with session.post(GEMINI_URL, json=payload,
+                                        headers={"x-goog-api-key": GEMINI_KEY}) as response:
+                    status = response.status
+                    if status != 200:
+                        raise RuntimeError(f"Gemini {status}: {await response.text()}")
+                    data = await response.json()
+                break
+            except Exception as e:
+                # неверный ключ или запрос повтором не исправить
+                if status in (400, 401, 403, 404) or attempt == AI_ATTEMPTS:
+                    raise
+                log.warning("Gemini: попытка %s из %s не удалась (%s)",
+                            attempt, AI_ATTEMPTS, status or type(e).__name__)
+                await asyncio.sleep(min(2 ** (attempt - 1), 10))  # 1, 2, 4, 8, дальше по 10 с
     candidates = data.get("candidates") or [{}]  # пусто, если запрос заблокирован фильтром
     return "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])
                    if not p.get("thought")).strip()

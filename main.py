@@ -77,7 +77,10 @@ if not BOT_TOKEN:
 YT_PROXY = os.getenv("YT_PROXY", "")  # прокси только для YouTube/TikTok
 COOKIES_B64 = os.getenv("YT_COOKIES_B64", "")  # файл cookies.txt в base64
 PROXY = os.getenv("PROXY", "")  # например socks5://user:pass@host:1080
-GROQ_KEY = os.getenv("GROQ_KEY", "")
+GROQ_KEY = os.getenv("GROQ_KEY", "")  # расшифровка голосовых
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")  # ИИ: текст и фото
+GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/"
+              "models/gemini-4-hydrogen:generateContent")
 SITE = "https://web.ligaudio.ru"  # поиск по команде «найти вк»
 ZVUK = "https://zvu4it.org"  # основной поиск по команде «найти»
 # обложка для песен с ligaudio, если в iTunes ничего не нашлось
@@ -86,7 +89,7 @@ BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0 Safari/537.36"
 # ключ Flyer; если оставить пустым, обязательная подписка выключится
 FLYER_KEY = os.getenv("FLYER_KEY", "")
 # ваш Telegram ID: напишите боту «никитабот айди» и впишите число вместо "0"
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_ID = int(os.getenv("ADMIN_ID") or "0")
 AI_PROMPT = ("ты - никита, тебе 21, ты фанат Снежаны, пишешь с ошибками, "
              "но даёшь верную информацию по запросу.")
 
@@ -479,7 +482,9 @@ def edit_photo(data: bytes, action: str) -> bytes:
         img = ImageOps.contain(img, (512, 512))  # одна сторона стикера ровно 512
         img.save(result, "WEBP")
     else:
-        PHOTO_ACTIONS[action](to_rgb(load_image(data, 4096))).save(result, "JPEG", quality=92)
+        img = PHOTO_ACTIONS[action](to_rgb(load_image(data, 4096)))
+        img.thumbnail((5000, 5000))  # Telegram: ширина + высота фото не больше 10000
+        img.save(result, "JPEG", quality=92)
     return result.getvalue()
 
 
@@ -678,27 +683,28 @@ def parse_speed(text: str) -> float | None:
 # ───────────── ИИ ─────────────
 async def ask_ai(question: str, image: bytes | None = None) -> str:
     """Один вопрос — один ответ: история переписки не хранится и не отправляется."""
-    content = question
+    parts = [{"text": question}]
     if image:
-        url = "data:image/jpeg;base64," + base64.b64encode(image).decode()
-        content = [{"type": "text", "text": question},
-                   {"type": "image_url", "image_url": {"url": url}}]
+        parts.append({"inlineData": {"mimeType": "image/jpeg",
+                                     "data": base64.b64encode(image).decode()}})
     payload = {
-        "model": "qwen/qwen3.8-27b",  # понимает и текст, и фото
-        "messages": [{"role": "system", "content": ai_prompt},
-                     {"role": "user", "content": content}],
-        "reasoning_effort": "none",  # без долгих размышлений, отвечает быстрее
-        "max_completion_tokens": 2000,
+        "systemInstruction": {"parts": [{"text": ai_prompt + " Пиши без Markdown-разметки."}]},
+        "contents": [{"role": "user", "parts": parts}],
+        # в лимит входят и размышления модели, поэтому он с запасом
+        "generationConfig": {"maxOutputTokens": 8192,
+                             "thinkingConfig": {"thinkingLevel": "low"}},
     }
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120),
                                      connector=ProxyConnector.from_url(PROXY) if PROXY else None) as session:
-        async with session.post("https://api.groq.com/openai/v1/chat/completions", json=payload,
-                                headers={"Authorization": f"Bearer {GROQ_KEY}"}) as response:
+        async with session.post(GEMINI_URL, json=payload,
+                                headers={"x-goog-api-key": GEMINI_KEY}) as response:
             if response.status != 200:
-                raise RuntimeError(f"Groq {response.status}: {await response.text()}")
+                raise RuntimeError(f"Gemini {response.status}: {await response.text()}")
             data = await response.json()
-    answer = data["choices"][0]["message"]["content"] or ""
-    return re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip() or "хз чё сказать("
+    candidates = data.get("candidates") or [{}]  # пусто, если запрос заблокирован фильтром
+    answer = "".join(p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])
+                     if not p.get("thought"))
+    return answer.strip() or "хз чё сказать("
 
 
 async def answer_ai(message: Message, question: str, photo_msg: Message | None = None):
@@ -720,7 +726,7 @@ async def answer_ai(message: Message, question: str, photo_msg: Message | None =
         answer = await ask_ai(question, image)
     except Exception as e:
         log.exception("Ошибка ИИ")
-        reason = str(e)[:8] if str(e).startswith("Groq ") else type(e).__name__
+        reason = str(e)[:10] if str(e).startswith("Gemini ") else type(e).__name__
         await message.reply(f"❌ ИИ щас не отвечает, попробуй позже. ({reason.strip(' :')})")
         return
     # в одном сообщении Telegram помещается не больше 4096 символов

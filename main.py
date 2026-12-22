@@ -516,6 +516,13 @@ def media_of(message: Message | None):
     """Возвращает (файл, "video" | "audio" | "photo") или None."""
     if not message:
         return None
+    found = _own_media(message)
+    # ответ на сообщение из другого чата или канала приходит отдельным полем
+    external = getattr(message, "external_reply", None)
+    return found or (_own_media(external) if external else None)
+
+
+def _own_media(message):
     if message.photo:
         return message.photo[-1], "photo"  # последний вариант — самый большой
     if message.video or message.animation or message.video_note:
@@ -527,6 +534,13 @@ def media_of(message: Message | None):
         kind = doc.mime_type.split("/")[0]
         return doc, "photo" if kind == "image" else kind
     return None
+
+
+def replied_voice(message: Message):
+    """Голосовое, на которое ответили (в том числе из другого чата)."""
+    reply = message.reply_to_message
+    external = getattr(message, "external_reply", None)
+    return (reply and reply.voice) or (external and external.voice) or None
 
 
 def keyboard(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -938,15 +952,15 @@ async def transcribe(audio: bytes) -> str:
 
 
 async def send_transcript(message: Message):
-    voice_msg = message.reply_to_message
-    if (voice_msg.voice.file_size or 0) > MAX_INPUT:
+    voice = replied_voice(message)
+    if (voice.file_size or 0) > MAX_INPUT:
         await message.reply("😕 Голосовое больше 20 МБ, не могу его открыть.")
         return
     status = await message.reply("⏳ Расшифровываю...")
     try:
         async with downloads:
             buffer = io.BytesIO()
-            await message.bot.download(voice_msg.voice, destination=buffer, timeout=300)
+            await message.bot.download(voice, destination=buffer, timeout=300)
             text = await transcribe(buffer.getvalue())
     except Exception as e:
         log.exception("Ошибка расшифровки")
@@ -1038,11 +1052,11 @@ def addressed(message: Message) -> bool:
     text = message.text.strip()
     if PREFIX_RE.match(text) or FIND_RE.match(text) or single_video_url(text):
         return True
+    if replied_voice(message) and wants_transcript(text, False):
+        return True
     reply = message.reply_to_message
     if not reply:
         return False
-    if reply.voice and wants_transcript(text, False):
-        return True
     pending = waiting_speed.get((message.chat.id, message.from_user.id))
     return bool(pending and reply.message_id == pending[1])  # ответ со своей скоростью
 
@@ -1140,8 +1154,7 @@ async def on_text(message: Message):
             await message.reply("Менять промт может только админ.")
         return
 
-    replied_voice = message.reply_to_message and message.reply_to_message.voice
-    if replied_voice and wants_transcript(text, bool(prefix)):
+    if replied_voice(message) and wants_transcript(text, bool(prefix)):
         await send_transcript(message)
         return
 
@@ -1183,15 +1196,25 @@ async def on_text(message: Message):
     ai = AI_RE.match(text) if prefix else None
     if ai:
         replied = message.reply_to_message
-        found = media_of(replied)
-        await answer_ai(message, text[ai.end():],
-                        photo_msg=replied if found and found[1] == "photo" else None)
+        photo_msg = None
+        for candidate in (replied, message):  # сообщение целиком — если ответ из другого чата
+            found = media_of(candidate)
+            if found and found[1] == "photo":
+                photo_msg = candidate
+                break
+        await answer_ai(message, text[ai.end():], photo_msg=photo_msg)
         return
 
     if not text:
-        if media_of(message.reply_to_message):
-            await show_media_menu(message.reply_to_message,
-                                  message.from_user.id if message.from_user else None)
+        target = next((m for m in (message.reply_to_message, message) if media_of(m)), None)
+        if target:
+            await show_media_menu(target, message.from_user.id if message.from_user else None)
+        elif message.reply_to_message or getattr(message, "external_reply", None):
+            log.warning("Ответ без файла: тип сообщения %s",
+                        message.reply_to_message.content_type if message.reply_to_message
+                        else "из другого чата")
+            await message.reply("Не вижу в этом сообщении видео, аудио или фото. "
+                                "Ответь на сообщение с файлом.")
         else:
             await message.answer("Напиши после «никитабот» ссылку или «ии» и вопрос. "
                                  "Музыку ищи словом «найти».")
